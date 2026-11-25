@@ -375,6 +375,34 @@
   .more-btn { display:block; width:100%; margin:10px 0 16px; padding:15px; border-radius:16px; border:1.5px solid #fff; background:#0b0b0d; color:#fff; font-size:15px; font-weight:700; box-shadow:0 0 12px rgba(255,255,255,.55), 0 0 26px rgba(255,255,255,.2); }
   .sh-note { color:var(--mute); font-size:12.5px; margin-top:6px; line-height:1.45; }
   @media (prefers-reduced-motion:reduce) { * { animation:none !important; transition:none !important; } }
+  /* мягкий неон: тонкие рамки и слабое свечение */
+  .search:focus, .fsel select:focus { border-color:rgba(255,255,255,.6); box-shadow:0 0 8px rgba(255,255,255,.15); }
+  .seg button.on { box-shadow:0 0 8px rgba(255,255,255,.25); }
+  #mset-per button.on, #tgroups button.on, #tsort button.on, #tper button.on, #sort button.on, #gper button.on, #mper button.on, #mmode button.on, #cur button.on, #csort button.on, #per button.on, #gper2 button.on, #lb-per button.on { border-color:rgba(255,255,255,.65); box-shadow:0 0 7px rgba(255,255,255,.2); }
+  nav button.on { box-shadow:inset 0 0 0 1px rgba(255,255,255,.4), 0 0 8px rgba(255,255,255,.12); }
+  .back, #lb-close, .lbn, #back-fab, #up, .gst, .more-btn, .dn-hist, .alb { border-width:1px; border-color:rgba(255,255,255,.5); box-shadow:0 0 7px rgba(255,255,255,.18); }
+  .bub { border-width:1.5px; }
+  .shr.fav.on, .favb.on, .favb { border-color:rgba(255,255,255,.55); box-shadow:0 0 7px rgba(255,255,255,.2); }
+  .tpr.me, .rl.me, .dcol.win { border-color:rgba(255,255,255,.6); box-shadow:0 0 8px rgba(255,255,255,.15); }
+  .hero { border-color:rgba(255,255,255,.55); box-shadow:0 0 10px rgba(255,255,255,.14); }
+  .ava { box-shadow:0 0 8px rgba(255,255,255,.3); }
+  .tile { border-color:rgba(255,255,255,.55); box-shadow:0 0 8px rgba(255,255,255,.16); }
+  .tdn { border-color:rgba(255,255,255,.7); box-shadow:0 0 10px rgba(255,255,255,.28); animation:none; }
+  .tfux { border-color:rgba(255,47,185,.65); box-shadow:0 0 9px rgba(255,47,185,.28); }
+  .tfux b, .tgold b { text-shadow:none; }
+  .tgold { border-color:rgba(255,210,74,.65); box-shadow:0 0 9px rgba(255,210,74,.25); }
+  .fr-c, .tick, .dn-addr { border-color:rgba(255,255,255,.5); box-shadow:0 0 7px rgba(255,255,255,.14); }
+  .fr-c.fr-t { border-color:rgba(255,47,185,.65) !important; box-shadow:0 0 9px rgba(255,47,185,.28) !important; }
+  .banner { border-color:rgba(255,47,185,.65) !important; box-shadow:0 0 9px rgba(255,47,185,.25) !important; }
+  #pf-body .pcard, #pf-body .row, #pf-hero .stat, #sheet-panel .pcard, #sheet-panel .frm select, #sheet-panel .frm input, #sheet-panel .cpy, #sheet-panel .seg button { border:1px solid rgba(255,255,255,.45); box-shadow:0 0 6px rgba(255,255,255,.12); }
+  #pf-fsub button:not(.on), #pf-tabs { border:1px solid rgba(255,255,255,.45); box-shadow:0 0 6px rgba(255,255,255,.12); }
+  #pf-tabs button.on { box-shadow:0 0 8px rgba(255,255,255,.25); }
+  .buy.alt { border-color:rgba(124,196,255,.6); box-shadow:0 0 9px rgba(124,196,255,.3); }
+  #dn-gram { border-width:1px; box-shadow:0 0 9px rgba(109,179,255,.35); }
+  #dn-go { border-width:1px; box-shadow:0 0 9px rgba(255,216,74,.35); }
+  .mk.best { box-shadow:0 4px 14px rgba(46,204,113,.12); }
+  .buy { border-width:1px !important; box-shadow:0 0 9px rgba(57,255,136,.25) !important; }
+  @keyframes glow { 50% { box-shadow:0 0 10px rgba(255,255,255,.3); } }
 </style>
 </head>
 <body>
@@ -474,7 +502,7 @@ setInterval(() => { tickShowUp = !tickShowUp; tickPaint(); }, 10000);
 setInterval(() => api('/gifts').then(v => { tickCompute(v); tickPaint(); }).catch(() => {}), 60000);
 document.addEventListener('click', e => { const t = e.target.closest('#ticker'); if (t && t.dataset.g) { hap(); navigate('models', t.dataset.g); } });
 const BANNER_HTML = '<span class="bn-t">РЕФЕРАЛЬНАЯ ГОНКА</span><span class="bn-s">4 NFT</span>';  // баннер реферальной гонки
-const bannerHtml = () => `<div class="banner rp" id="banner">${LANG === 'en' ? '<span class="bn-t">REFERRAL RACE</span><span class="bn-s">4 NFT</span>' : BANNER_HTML}</div>`;
+const bannerHtml = () => '';  // баннер реферальной гонки выключен (вернуть: `<div class="banner rp" id="banner">...</div>`)
 const topbar = (title, icon, fav) => `<div class="top">${icon ? `<img class="hico" src="${icon}" alt="" onerror="this.style.display='none'"><h1 class="gt">${title}</h1>` : `<h1>${title}</h1>`}${fav ? `<button class="shr rp fav ${U.isFav(fav.kind, fav.gift, fav.model) ? 'on' : ''}" id="fav" ${favAttr(fav)} aria-label="Favorite">${STAR}</button>` : ''}${tickHtml()}<button class="shr rp" id="share" aria-label="Share"><svg viewBox="0 0 24 24"><circle cx="18" cy="5" r="2.6"/><circle cx="6" cy="12" r="2.6"/><circle cx="18" cy="19" r="2.6"/><path d="M8.3 10.8l7.4-4.3M8.3 13.2l7.4 4.3"/></svg></button><div class="lang rp" id="lang"><span class="${LANG === 'ru' ? 'on' : ''}">RU</span><span class="${LANG === 'en' ? 'on' : ''}">EN</span></div></div>`;
 // API отвечает только внутри Telegram: к каждому запросу прикладываем подписанные данные открытия (initData)
 const apiCache = new Map();
@@ -1484,7 +1512,7 @@ async function showProfile() {
   $('#tl-stars').onclick = () => { hap(); openLink('https://split.tg/?ref=407405'); };
   $('#tl-chat').onclick = () => { hap(); openLink('https://t.me/peeppo_chat'); };
   if ($('#tl-chan')) $('#tl-chan').onclick = () => { hap(); openLink(CHANNEL_URL); };
-  $('#tl-friends').onclick = () => { hap(); openForm(T('pf_friends'), '<div id="fr-body"></div>', () => { drawFriends($('#fr-body')); loadFriendsCount(); }); };
+  // блок «Друзья N» только показывает число друзей, по нажатию ничего не открывается
   $('#tl-donate').onclick = () => { hap(); openForm(T('pf_donate'), '<div id="dn-body"></div>', () => drawDonate($('#dn-body'))); };
   drawHero(id);
   const body = $('#pf-body');
@@ -1559,7 +1587,7 @@ const TILES_HTML = () => `<div class="tiles">
     <button class="tile tsh rp" id="tl-chat"><b>${T('chat_b')}</b></button>
     <button class="tile tfux rp" id="tl-donate"><b>${T('pf_donate')}</b></button>
     <button class="tile tsh rp ${CHANNEL_URL ? '' : 'wide'}" id="tl-share"><b>${T('share_t')}</b></button>
-    <button class="tile tsh rp ${CHANNEL_URL ? '' : 'wide'}" id="tl-friends"><b><span id="fr-lbl">${friendsLbl()}</span></b></button>
+    <button class="tile tsh ${CHANNEL_URL ? '' : 'wide'}" id="tl-friends" style="pointer-events:none;cursor:default" tabindex="-1"><b><span id="fr-lbl">${friendsLbl()}</span></b></button>
     ${CHANNEL_URL ? `<button class="tile tsh rp" id="tl-chan"><b>${T('chan_b')}</b></button>` : ''}
     <button class="tile tgold rp" id="tl-stars" style="grid-column:1 / -1"><b>${T('stars_buy')}</b></button></div>`;
 async function loadFriendsCount() {  // «Друзья 1»: число приглашённых на кнопке

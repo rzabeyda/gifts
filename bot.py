@@ -18,6 +18,14 @@ from dotenv import load_dotenv
 load_dotenv()
 WEBAPP_URL = os.getenv("WEBAPP_URL", "https://gifts.zabeyda.lol")
 OWNER_ID = int(os.getenv("OWNER_ID", "7308147004"))
+OWNER_QUIET = True  # владельцу в чат бота больше не приходят автоматические уведомления (ответы на его команды и кнопки работают)
+
+
+async def owner_msg(bot, text, **kw):
+    """Сообщение владельцу; при OWNER_QUIET не отправляется."""
+    if OWNER_QUIET:
+        return None
+    return await owner_msg(bot, text, **kw)
 DB_PATH = os.getenv("DB_PATH", "gifts.db")
 WELCOME = Path(__file__).parent / "welcome.jpg"  # картинка из pics/gift.jpg
 TZ = timezone(timedelta(hours=3))  # дни считаем по московскому времени
@@ -151,7 +159,7 @@ async def start(m: Message, command: CommandObject):
                     con.commit(); con.close()
                     if recent == 5:
                         try:
-                            await m.bot.send_message(OWNER_ID, f"Антибот: у {inv} пачка приглашений за минуту, новые не засчитываются")
+                            await owner_msg(m.bot, f"Антибот: у {inv} пачка приглашений за минуту, новые не засчитываются")
                         except Exception:
                             pass
                     return
@@ -160,14 +168,15 @@ async def start(m: Message, command: CommandObject):
                 con.close()
                 if m.from_user.is_premium:  # друг с Premium засчитывается сразу: +1 бот +3 Premium
                     try:
-                        await m.bot.send_message(ref, "Друг с Premium засчитан: +3 билета в розыгрыше. Статистика: /ref")
+                        if ref != OWNER_ID:
+                            await m.bot.send_message(ref, "Друг с Premium засчитан: +3 билета в розыгрыше. Статистика: /ref")
                     except Exception:
                         pass
             except Exception:
                 pass
         who = f"@{m.from_user.username}" if m.from_user.username else (m.from_user.full_name or str(m.from_user.id))
         try:
-            await m.bot.send_message(OWNER_ID, f"{inv} привёл {who}" if inv else f"Новый юзер {who}")
+            await owner_msg(m.bot, f"{inv} привёл {who}" if inv else f"Новый юзер {who}")
         except Exception:
             pass
 
@@ -296,7 +305,7 @@ async def raffle_announcer(bot: Bot):
     try:
         con = sqlite3.connect(DB_PATH, timeout=10)
         row = raffle_pick(con)
-        await bot.send_message(OWNER_ID, raffle_text(con, row) if row else "Розыгрыш завершён: засчитанных друзей нет")
+        await owner_msg(bot, raffle_text(con, row) if row else "Розыгрыш завершён: засчитанных друзей нет")
         con.close()
     except Exception:
         pass
@@ -318,7 +327,7 @@ async def withdraw_cmd(m: Message):
     con.commit(); con.close()
     who = f"@{m.from_user.username}" if m.from_user.username else (m.from_user.full_name or str(m.from_user.id))
     try:
-        await m.bot.send_message(OWNER_ID, f"Заявка #{pid}: {who} просит вывести {avail} TGS. Выплатил: /paid {pid}")
+        await owner_msg(m.bot, f"Заявка #{pid}: {who} просит вывести {avail} TGS. Выплатил: /paid {pid}")
     except Exception:
         pass
     await m.answer("Заявка отправлена, выплата вручную." if ru else "Request sent, payout is manual.")
@@ -348,19 +357,7 @@ async def paid_cmd(m: Message, command: CommandObject):
 async def admin(m: Message):
     if m.from_user.id != OWNER_ID:
         return
-    await m.answer(admin_stats(), reply_markup=OWNER_KB)
-
-
-OWNER_KB = ReplyKeyboardMarkup(keyboard=[[KeyboardButton(text="admin"), KeyboardButton(text="ref")]], resize_keyboard=True, is_persistent=True)
-
-
-@dp.message(F.text.in_({"admin", "ref"}) & (F.from_user.id == OWNER_ID))
-async def owner_buttons(m: Message):
-    """Кнопки внизу чата только у владельца: слева admin, справа ref."""
-    if m.text == "admin":
-        await m.answer(admin_stats(), reply_markup=OWNER_KB)
-    else:
-        await ref_cmd(m)
+    await m.answer(admin_stats())  # кнопок внизу чата больше нет
 
 
 @dp.pre_checkout_query()
@@ -379,7 +376,7 @@ async def paid(m: Message):
             msg = None
         con.execute("INSERT OR IGNORE INTO donations (id, ts, kind, who, amount, msg) VALUES (?,?,?,?,?,?)", (f"stars:{sp.telegram_payment_charge_id}", int(time.time()), "stars", who, float(sp.total_amount), msg))
         con.commit(); con.close()
-        await m.bot.send_message(OWNER_ID, f"Донат {sp.total_amount} Stars от {who}" + (chr(10) + msg if msg else ""))
+        await owner_msg(m.bot, f"Донат {sp.total_amount} Stars от {who}" + (chr(10) + msg if msg else ""))
     except Exception:
         pass
     con = sqlite3.connect(DB_PATH, timeout=10)
@@ -479,7 +476,7 @@ async def daily_report(bot: Bot):
             nxt += timedelta(days=1)
         await asyncio.sleep((nxt - now).total_seconds())
         try:
-            await bot.send_message(OWNER_ID, admin_stats())
+            await owner_msg(bot, admin_stats())
         except Exception:
             pass
 

@@ -34,13 +34,13 @@ async def keep_warm():
             await api_themes()
             await all_models()
             # тяжёлый расчёт «изменений моделей» обновляем заранее, пока кэш ещё не истёк, чтобы пользователь его не ждал
-            if time.time() - _mc_cache["t"] > 420:
+            if time.time() - _mc_cache["t"] > 1200:
                 async with _mc_lock:
-                    if time.time() - _mc_cache["t"] > 420:
+                    if time.time() - _mc_cache["t"] > 1200:
                         await _model_changes_compute()
         except Exception as e:
             logging.warning("warm: %s", e)
-        await asyncio.sleep(10)
+        await asyncio.sleep(15)
 
 
 @asynccontextmanager
@@ -48,19 +48,20 @@ async def lifespan(app: FastAPI):
     await db.init()
     tasks = [
         asyncio.create_task(collectors.run_forever(collectors.collect_catalog, 3600, "catalog")),
-        asyncio.create_task(collectors.run_forever(collectors.collect_rates, 60, "rates")),
+        asyncio.create_task(collectors.run_forever(collectors.collect_rates, 120, "rates")),
         asyncio.create_task(collectors.run_forever(collectors.collect_marketcap, 600, "marketcap")),
         asyncio.create_task(collectors.run_forever(collectors.collect_supply, 6 * 3600, "supply")),
-        asyncio.create_task(collectors.run_forever(collectors.collect_marketcap_estimate, 60, "marketcap-est")),
-        asyncio.create_task(collectors.run_forever(collectors.collect_floors, 300, "floors")),
+        asyncio.create_task(collectors.run_forever(collectors.collect_marketcap_estimate, 600, "marketcap-est")),
+        asyncio.create_task(collectors.run_forever(collectors.collect_floors, 600, "floors")),
         asyncio.create_task(collectors.run_forever(collectors.collect_peek, 900, "peek")),
         asyncio.create_task(collectors.run_forever(collectors.collect_donations, 600, "donations")),
         asyncio.create_task(collectors.run_forever(collectors.collect_peek_models, 3 * 3600, "peek-models")),
         asyncio.create_task(collectors.run_forever(collectors.collect_issued, 12 * 3600, "issued")),
-        asyncio.create_task(collectors.run_forever(collectors.collect_sales, 30, "sales")),
+        asyncio.create_task(collectors.run_forever(collectors.collect_sales, 60, "sales")),
         asyncio.create_task(collectors.run_forever(collectors.prewarm_images, 900, "images")),
         asyncio.create_task(cap_snapshots()),
         asyncio.create_task(keep_warm()),
+        asyncio.create_task(own_snapshots()),
         asyncio.create_task(alerts_loop()),
         asyncio.create_task(digest_loop()),
         asyncio.create_task(snapshot_loop()),
@@ -120,13 +121,9 @@ async def effective_floors() -> dict:
     выставленный лот) не должна тянуть вниз цену всего подарка, поэтому такие продажи отбрасываются.
     Результат кэшируется на минуту.
     """
-    if time.time() - _eff_cache["t"] < 60:
+    if time.time() - _eff_cache["t"] < 120:
         return _eff_cache["v"]
-    base = await q(
-        """SELECT f.gift, f.model, f.price_ton, f.ts FROM floors f
-           WHERE f.market = 'community' AND f.model != ''
-             AND f.ts = (SELECT MAX(ts) FROM floors x WHERE x.gift = f.gift AND x.model = f.model)"""
-    )
+    base = await q(db.LATEST_MODEL_FLOORS)
     sold = await q(
         "SELECT gift, model, price_ton, ts FROM sales WHERE ts > strftime('%s','now') - ?", (FRESH_SALE,)
     )
@@ -206,10 +203,10 @@ async def effective_floors() -> dict:
 @app.get("/api/gifts")
 async def gifts():
     """Коллекции с ценой, тиражом, капитализацией и изменениями (кэш 30 секунд: расчёт тяжёлый, ~1 с)."""
-    if _gifts_cache["v"] is not None and time.time() - _gifts_cache["t"] < 30:
+    if _gifts_cache["v"] is not None and time.time() - _gifts_cache["t"] < 60:
         return _gifts_cache["v"]
     async with _gifts_cache["lock"]:  # одновременные запросы ждут один пересчёт, а не считают каждый свой
-        if _gifts_cache["v"] is not None and time.time() - _gifts_cache["t"] < 30:
+        if _gifts_cache["v"] is not None and time.time() - _gifts_cache["t"] < 60:
             return _gifts_cache["v"]
         rows = await _gifts_compute()
         _gifts_cache.update(t=time.time(), v=rows)
@@ -225,7 +222,7 @@ async def _gifts_compute():
         SELECT g.name, g.gift_id, g.released_at,
                (SELECT total FROM supply s WHERE s.gift_id = g.gift_id) AS supply,
                (SELECT COUNT(*) FROM models m WHERE m.gift = g.name) AS models,
-               (SELECT MAX(f.ts) FROM floors f WHERE f.gift = g.name) AS updated
+               (SELECT f.ts FROM floors f WHERE f.gift = g.name AND f.model = '' ORDER BY f.ts DESC LIMIT 1) AS updated
         FROM gifts g WHERE g.upgradable = 1 ORDER BY g.released_at
         """
     )
@@ -235,13 +232,20 @@ async def _gifts_compute():
     # история floor коллекции (снимки источника): по ней считаем изменение цены за разные периоды
     hist: dict[str, list] = {}
     for h in await q(
-        "SELECT gift, ts, price_ton FROM floors WHERE model = '' AND market = 'community' ORDER BY gift, ts"
+        "SELECT gift, ts, price_ton FROM floors WHERE gift IN (SELECT name FROM gifts) AND model = '' AND market = 'community' AND ts <= 1794969300 ORDER BY gift, ts"
     ):
         hist.setdefault(h["gift"], []).append((h["ts"], h["price_ton"]))
+    gfl = {g: {"price_ton": s[-1][1], "ts": s[-1][0]} for g, s in hist.items() if s}  # цена подарка из датасета (floor_price_ton): последняя точка истории
+    for o in await q("SELECT gift, ts, price_ton FROM own_floors WHERE gift IN (SELECT name FROM gifts) AND model = '' ORDER BY gift, ts"):
+        s = hist.setdefault(o["gift"], [])  # своих точек добавляем только позже последней точки датасета
+        if not s or o["ts"] > s[-1][0]:
+            s.append((o["ts"], o["price_ton"]))
+    for r in rows:  # подарок без снимков в датасете: ряд цены по продажам, чтобы считать рост
+        if len(hist.get(r["name"], [])) < 2:
+            ser = await sales_series(r["name"], None, 365)
+            if len(ser) >= 2:
+                hist[r["name"]] = [(p["ts"], p["price_ton"]) for p in ser]
     mkt = {x["gift"]: x for x in await q("SELECT gift, portals, mrkt, getgems FROM market_prices")}
-    gfl = {x["gift"]: x for x in await q(  # цена подарка из датасета (floor_price_ton), как в Gift Charts
-        """SELECT f.gift, f.price_ton, f.ts FROM floors f WHERE f.model = '' AND f.market = 'community'
-           AND f.ts = (SELECT MAX(ts) FROM floors x WHERE x.gift = f.gift AND x.model = '')""")}
     now_ts = time.time()
     trades: dict[str, dict] = {}  # продажи с MRKT (наша база продаж): число и оборот за периоды
     for per, days in PERIOD_DAYS.items():
@@ -259,13 +263,46 @@ async def _gifts_compute():
         r["upgraded"] = upg.get(r["name"])
         count = r["upgraded"] or r["supply"]
         r["cap_ton"] = r["floor_ton"] * count if r["floor_ton"] and count else None
-        r["changes"] = price_changes(hist.get(r["name"], []))
+        ser = list(hist.get(r["name"], []))
+        if r["floor_ton"] and (not ser or ser[-1][0] < now_ts - 600):
+            ser.append((int(now_ts), r["floor_ton"]))
+        r["changes"] = price_changes(ser)
+        if r["changes"].get("1d") is None:  # своего ряда за сутки ещё нет: оцениваем по продажам (уровень цен сейчас и сутки назад)
+            sc = (await sales_level_changes()).get(r["name"])
+            if sc is not None:
+                r["changes"]["1d"] = sc
         t = trades.get(r["name"], {})
         r["trades"] = {per: (t.get(per) or (0, 0))[0] for per in PERIOD_DAYS}
         r["volume"] = {per: round((t.get(per) or (0, 0))[1] or 0, 1) for per in PERIOD_DAYS}
         mp = mkt.get(r["name"])
         r["markets"] = {"portals": mp["portals"], "mrkt": mp["mrkt"], "getgems": mp["getgems"]} if mp else {}
     return rows
+
+
+_slc_cache: dict = {"t": 0.0, "v": {}}
+
+
+async def sales_level_changes() -> dict:
+    """Изменение уровня цен подарка за сутки по продажам: нижняя четверть цен за последние 6 часов против окна ±3 часа сутки назад.
+    Нужно, пока у подарка нет собственного суточного ряда цен. Считается только при >= 5 продажах в каждом окне."""
+    if time.time() - _slc_cache["t"] < 600 and _slc_cache["v"]:
+        return _slc_cache["v"]
+    now_t = time.time()
+    a, b = {}, {}
+    for r in await q("SELECT gift, ts, price_ton FROM sales WHERE ts > ?", (int(now_t - 28 * 3600),)):
+        if r["ts"] > now_t - 6 * 3600:
+            a.setdefault(r["gift"], []).append(r["price_ton"])
+        elif now_t - 27 * 3600 < r["ts"] < now_t - 21 * 3600:
+            b.setdefault(r["gift"], []).append(r["price_ton"])
+    out = {}
+    for g, pa in a.items():
+        pb = b.get(g)
+        if pb and len(pa) >= 5 and len(pb) >= 5:
+            la, lb = sorted(pa)[len(pa) // 4], sorted(pb)[len(pb) // 4]
+            if lb > 0:
+                out[g] = round((la / lb - 1) * 100, 2)
+    _slc_cache.update(t=time.time(), v=out)
+    return out
 
 
 PERIOD_DAYS = {"1h": 1 / 24, "1d": 1, "1w": 7, "1m": 30, "all": None}
@@ -281,10 +318,12 @@ def price_changes(series: list[tuple[int, float]]) -> dict:
         return out
     last_ts, last_p = series[-1]
     for key, days in PERIOD_DAYS.items():
-        older = [p for t, p in series[:-1] if days is not None and t <= last_ts - days * 86400]
+        older = [(t, p) for t, p in series[:-1] if days is not None and t <= last_ts - days * 86400]
         if not older and days is not None and days < 1:  # за час сравнивать не с чем: нужен снимок старше часа
             continue
-        base = older[-1] if older else series[0][1]
+        if older and last_ts - days * 86400 - older[-1][0] > max(days * 86400 * 0.6, 6 * 3600):
+            continue  # ближайший снимок слишком старый для этого периода (например, пропуск из-за остановки источника): прочерк
+        base = older[-1][1] if older else series[0][1]
         if base:
             out[key] = round((last_p / base - 1) * 100, 2)
     return out
@@ -349,12 +388,35 @@ async def models(gift: str):
     return rows
 
 
+async def sales_series(gift: str, model: str | None, days: float) -> list[dict]:
+    """Почасовой ряд цены по реальным продажам (для подарков без снимков в датасете):
+    за каждый час берётся нижняя четверть цен продаж за последние 6 часов. -> [{ts, price_ton}]"""
+    since = int(time.time() - days * 86400)
+    if model is None:
+        rows = await q("SELECT ts / 3600 AS h, price_ton FROM sales WHERE gift = ? AND ts > ? ORDER BY h", (gift, since))
+    else:
+        rows = await q("SELECT ts / 3600 AS h, price_ton FROM sales WHERE gift = ? AND model = ? AND ts > ? ORDER BY h", (gift, model, since))
+    if not rows:
+        return []
+    by_h: dict[int, list[float]] = {}
+    for r in rows:
+        by_h.setdefault(r["h"], []).append(r["price_ton"])
+    out, hours = [], sorted(by_h)
+    for h in range(hours[0], hours[-1] + 1):
+        win = [p for k in range(h - 5, h + 1) for p in by_h.get(k, ())]
+        if not win:
+            continue
+        win.sort()
+        out.append({"ts": h * 3600 + 1800, "price_ton": win[len(win) // 4]})  # нижняя четверть продаж за 6 часов: цена коллекции без случайно дешёвых лотов
+    return out
+
+
 @app.get("/api/gifts/{gift}/models/{model}/history")
 async def history(gift: str, model: str, days: int = 7):
     """История цены модели (снимки датасета) и точки реальных продаж за период."""
     floors = await q(
         """SELECT ts, MIN(price_ton) AS price_ton FROM floors
-           WHERE gift = ? AND model = ? AND ts > strftime('%s','now') - ? * 86400
+           WHERE gift = ? AND model = ? AND ts <= 1794969300 AND ts > strftime('%s','now') - ? * 86400
            GROUP BY ts ORDER BY ts""",
         (gift, model, days),
     )
@@ -363,6 +425,10 @@ async def history(gift: str, model: str, days: int = 7):
            WHERE gift = ? AND model = ? AND ts > strftime('%s','now') - ? * 86400 ORDER BY ts""",
         (gift, model, days),
     )
+    last = floors[-1]["ts"] if floors else 0  # после остановки датасета ряд продолжают собственные снимки
+    floors += await q("SELECT ts, price_ton FROM own_floors WHERE gift = ? AND model = ? AND ts > ? AND ts > strftime('%s','now') - ? * 86400 ORDER BY ts", (gift, model, last, days))
+    if len(floors) < 2:  # модели нет в датасете: линия цены строится по продажам
+        floors = await sales_series(gift, model, days)
     return {"floors": floors, "sales": sales}
 
 
@@ -371,7 +437,7 @@ async def gift_history(gift: str, days: int = 30):
     """История цены подарка (floor коллекции по снимкам источника + сегодняшняя цена) и реальные продажи."""
     floors = await q(
         """SELECT ts, price_ton FROM floors
-           WHERE gift = ? AND model = '' AND market = 'community' AND ts > strftime('%s','now') - ? * 86400
+           WHERE gift = ? AND model = '' AND market = 'community' AND ts <= 1794969300 AND ts > strftime('%s','now') - ? * 86400
            ORDER BY ts""",
         (gift, days),
     )
@@ -380,6 +446,10 @@ async def gift_history(gift: str, days: int = 30):
               WHERE gift = ? AND ts > strftime('%s','now') - ? * 86400 ORDER BY ts DESC LIMIT 400) ORDER BY ts""",
         (gift, days),
     )
+    last = floors[-1]["ts"] if floors else 0  # после остановки датасета ряд продолжают собственные снимки
+    floors += await q("SELECT ts, price_ton FROM own_floors WHERE gift = ? AND model = '' AND ts > ? AND ts > strftime('%s','now') - ? * 86400 ORDER BY ts", (gift, last, days))
+    if len(floors) < 2:  # подарка нет в датасете: линия цены строится по продажам
+        floors = await sales_series(gift, None, days)
     price = caps.collection_floor({m: p for m, (p, _) in (await effective_floors()).get(gift, {}).items()})
     # сегодняшняя цена (как в списке подарков) отдаётся отдельно: она откалибрована по свежим продажам и не
     # должна выглядеть как скачок на линии из снимков источника
@@ -546,6 +616,7 @@ def verify_init_data(raw: str) -> int | None:
 
 
 OWNER_ID = int(os.getenv("OWNER_ID", "7308147004"))
+OWNER_QUIET = True  # автоматические уведомления владельцу выключены
 
 
 async def notify_owner(uid: int, username: str | None, name: str, src: str):
@@ -556,7 +627,8 @@ async def notify_owner(uid: int, username: str | None, name: str, src: str):
     text = f"Новый юзер {who}"
     try:
         async with httpx.AsyncClient(timeout=15) as c:
-            await c.post(f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN', '')}/sendMessage", json={"chat_id": OWNER_ID, "text": text})
+            if not OWNER_QUIET:
+                await c.post(f"https://api.telegram.org/bot{os.getenv('BOT_TOKEN', '')}/sendMessage", json={"chat_id": OWNER_ID, "text": text})
     except Exception as e:
         logging.warning("notify_owner: %s", e)
 
@@ -1026,7 +1098,7 @@ async def credit_referrals():
                     cur = await conn.execute("INSERT OR IGNORE INTO ref_credits (invited_id, inviter_id, nft_slug, stars, ts) VALUES (?,?,?,?,?)",
                                              (r["invited_id"], r["inviter_id"], fresh, REF_STARS, int(time.time())))
                     await conn.commit()
-                if cur.rowcount > 0 and token:
+                if cur.rowcount > 0 and token and r["inviter_id"] != OWNER_ID:
                     u = await q("SELECT COALESCE(lang, 'ru') AS lang FROM users WHERE tg_id = ?", (r["inviter_id"],))
                     ru = (u[0]["lang"] if u else "ru") == "ru"
                     try:
@@ -1220,6 +1292,8 @@ async def alerts_loop():
                 eff, mch = await effective_floors(), await model_changes()
                 async with httpx.AsyncClient(timeout=20) as c:
                     for a in rows:
+                        if a["tg_id"] == OWNER_ID and OWNER_QUIET:
+                            continue
                         if a["cond"] == "change" and time.time() - a["last_fire"] < 86400:
                             continue
                         g = g_by.get(a["gift"])
@@ -1310,7 +1384,7 @@ async def digest_loop():
         await asyncio.sleep((nxt - now).total_seconds())
         try:
             token = os.getenv("BOT_TOKEN", "")
-            users = await q("SELECT DISTINCT f.tg_id, COALESCE(u.lang, 'ru') AS lang FROM favs f JOIN users u ON u.tg_id = f.tg_id WHERE u.digest = 1")
+            users = await q("SELECT DISTINCT f.tg_id, COALESCE(u.lang, 'ru') AS lang FROM favs f JOIN users u ON u.tg_id = f.tg_id WHERE u.digest = 1 AND f.tg_id != 7308147004")
             if not (users and token):
                 continue
             g_by = {g["name"]: g for g in await gifts()}
@@ -1376,7 +1450,7 @@ async def _broadcast_gift(c, token: str, caption_ru: str, caption_en: str, photo
         await send_gift_announce(c, token, CHAT_TARGET, True, "", (caption_ru, [], caption_ru), photo, param, group=True)
     except Exception:
         pass
-    users = await q("SELECT tg_id, COALESCE(lang, 'ru') AS lang FROM users WHERE digest = 1")
+    users = await q("SELECT tg_id, COALESCE(lang, 'ru') AS lang FROM users WHERE digest = 1 AND tg_id != ?", (OWNER_ID,))
     for u in users:
         ru = u["lang"] == "ru"
         code = await send_gift_announce(c, token, u["tg_id"], ru, "", (caption_ru if ru else caption_en, [], ""), photo, base + ("?s=" + param if param else ""))
@@ -1467,7 +1541,7 @@ _all_models_cache: dict = {"t": 0.0, "v": None}
 
 
 async def all_models() -> list:
-    if _all_models_cache["v"] is not None and time.time() - _all_models_cache["t"] < 60:
+    if _all_models_cache["v"] is not None and time.time() - _all_models_cache["t"] < 120:
         return _all_models_cache["v"]
     eff = await effective_floors()
     out = []
@@ -1517,54 +1591,108 @@ async def model_changes() -> dict:
     (источник долго не обновлялся) — период для модели недоступен. «Всё» — самый ранний снимок.
     Строки читаются потоком и по одной модели: в памяти держится только текущая модель, а не вся таблица.
     """
-    if time.time() - _mc_cache["t"] < 600 and _mc_cache["v"] is not None:
+    if time.time() - _mc_cache["t"] < 1500 and _mc_cache["v"] is not None:
         return _mc_cache["v"]
     async with _mc_lock:  # пересчёт тяжёлый (читает всю историю цен): одновременные запросы ждут один расчёт, а не запускают свои
-        if time.time() - _mc_cache["t"] < 600 and _mc_cache["v"] is not None:
+        if time.time() - _mc_cache["t"] < 1500 and _mc_cache["v"] is not None:
             return _mc_cache["v"]
         return await _model_changes_compute()
 
 
 async def _model_changes_compute() -> dict:
+    """Изменение цены моделей за периоды. Для каждой модели база сравнения ищется точечным запросом по индексу:
+    последняя цена не позже «период» назад (с допуском), «всё» — самая ранняя. Сначала смотрим собственные снимки
+    (они новее), потом датасет. История целиком не читается."""
     out: dict[tuple, dict] = {}
-
-    def finish(key, s, latest):
-        ts1, p1 = s[-1]
-        if latest - ts1 > 6 * 3600 or p1 < 1:  # модели без свежей цены пропускаем
-            return
-        res = {}
-        for per, days in MC_PERIODS.items():
-            if days is None:
-                base = s[0][1] if len(s) > 1 else None
-            else:
-                tgt = ts1 - days * 86400
-                older = [(t, p) for t, p in s if t <= tgt]
-                base = older[-1][1] if older and tgt - older[-1][0] <= max(days * 86400 * 0.6, 6 * 3600) else None
-            res[per] = round((p1 / base - 1) * 100, 2) if base and base >= 1 else None
-        out[key] = {"price": p1, **res}
-
+    cols = []
+    for per, days in MC_PERIODS.items():
+        if days is None:
+            cols.append("COALESCE((SELECT b.price_ton FROM floors b WHERE b.gift = l.gift AND b.model = l.model AND b.market = 'community' AND b.ts <= 1794969300 ORDER BY b.ts LIMIT 1), "
+                        "(SELECT b.price_ton FROM own_floors b WHERE b.gift = l.gift AND b.model = l.model ORDER BY b.ts LIMIT 1)) AS b_all, "
+                        "COALESCE((SELECT b.ts FROM floors b WHERE b.gift = l.gift AND b.model = l.model AND b.market = 'community' AND b.ts <= 1794969300 ORDER BY b.ts LIMIT 1), "
+                        "(SELECT b.ts FROM own_floors b WHERE b.gift = l.gift AND b.model = l.model ORDER BY b.ts LIMIT 1)) AS t_all")
+        else:
+            sec = int(round(days * 86400))
+            tol = int(max(days * 86400 * 0.6, 6 * 3600))
+            win = f"b.ts <= l.ts - {sec} AND b.ts >= l.ts - {sec + tol}"
+            cols.append(f"COALESCE((SELECT b.price_ton FROM own_floors b WHERE b.gift = l.gift AND b.model = l.model AND {win} ORDER BY b.ts DESC LIMIT 1), "
+                        f"(SELECT b.price_ton FROM floors b WHERE b.gift = l.gift AND b.model = l.model AND b.market = 'community' AND b.ts <= 1794969300 AND {win} ORDER BY b.ts DESC LIMIT 1)) AS b_{per}")
     async with db.connect() as conn:
-        cur = await conn.execute("SELECT MAX(ts) AS t FROM floors WHERE market = 'community' AND model != ''")
+        await conn.execute("DROP TABLE IF EXISTS temp.lt")
+        await conn.execute("CREATE TEMP TABLE lt AS SELECT gift, model, price_ton, MAX(ts) AS ts FROM (" + db.LATEST_MODEL_FLOORS +
+                           " UNION ALL SELECT o.gift, o.model, o.price_ton, o.ts FROM own_floors o WHERE o.ts > strftime('%s','now') - 86400) GROUP BY gift, model")
+        cur = await conn.execute("SELECT MAX(ts) AS t FROM lt")
         latest = (await cur.fetchone())["t"] or 0
         cur = await conn.execute(
-            "SELECT gift, model, ts, price_ton FROM floors WHERE market = 'community' AND model != '' ORDER BY gift, model, ts"
-        )
-        key, cur_s = None, []
-        while True:
-            rows = await cur.fetchmany(20000)
-            if not rows:
-                break
-            for r in rows:
-                k = (r[0], r[1])
-                if k != key:
-                    if key is not None and cur_s:
-                        finish(key, cur_s, latest)
-                    key, cur_s = k, []
-                cur_s.append((r[2], r[3]))
-        if key is not None and cur_s:
-            finish(key, cur_s, latest)
+            "SELECT l.gift AS gift, l.model AS model, l.ts AS ts1, l.price_ton AS p1, " + ", ".join(cols) +
+            " FROM lt l WHERE l.ts >= ? AND l.price_ton >= 1", (latest - 6 * 3600,))  # модели без свежей цены пропускаем
+        for r in await cur.fetchall():
+            p1, res = r["p1"], {}
+            for per, days in MC_PERIODS.items():
+                if days is None:
+                    base = r["b_all"] if r["t_all"] is not None and r["t_all"] < r["ts1"] else None  # есть хотя бы две точки
+                else:
+                    base = r["b_" + per]
+                res[per] = round((p1 / base - 1) * 100, 2) if base and base >= 1 else None
+            out[(r["gift"], r["model"])] = {"price": p1, **res}
+        await conn.execute("DROP TABLE IF EXISTS temp.lt")
     _mc_cache.update(t=time.time(), v=out)
     return out
+
+
+async def _own_snapshot_once() -> int:
+    """Снимок цен приложения (то, что видит пользователь): подарки и модели. Пишем, если цена изменилась больше чем на 0.5%
+    или последняя запись старше 5 часов. Первый раз для подарков заполняем пропуск с момента остановки датасета по продажам."""
+    now_ts = int(time.time())
+    eff, gl = await effective_floors(), await gifts()
+    recent: dict = {}
+    for r in await q("SELECT gift, model, price_ton, ts FROM own_floors WHERE ts > ?", (now_ts - 6 * 3600,)):
+        k = (r["gift"], r["model"])
+        if k not in recent or r["ts"] > recent[k][0]:
+            recent[k] = (r["ts"], r["price_ton"])
+    rows = []
+
+    def add(gift, model, price):
+        if not price or price <= 0:
+            return
+        prev = recent.get((gift, model))
+        if model and prev and now_ts - prev[0] < 5 * 3600 and abs(price / prev[1] - 1) < 0.005:  # у моделей пишем только изменения
+            return
+        rows.append((now_ts, gift, model, float(price)))
+
+    for g in gl:
+        add(g["name"], "", g.get("floor_ton"))
+    for gift, ms in eff.items():
+        for model, val in ms.items():
+            add(gift, model, val[0])
+    have = {r["gift"] for r in await q("SELECT g.name AS gift FROM gifts g WHERE EXISTS (SELECT 1 FROM own_floors o WHERE o.gift = g.name AND o.model = '' LIMIT 1)")}
+    for g in gl:  # заполнение пропуска по продажам (один раз на подарок)
+        if g["name"] in have:
+            continue
+        last = await q("SELECT ts FROM floors WHERE gift = ? AND model = '' AND market = 'community' AND ts <= " + str(db.DATASET_STALL_TS) + " ORDER BY ts DESC LIMIT 1", (g["name"],))
+        if last:  # у подарка есть настоящая история датасета: пропуск не заполняем (линия идёт напрямую к первой своей точке)
+            continue
+        last_ts = 0
+        for p in await sales_series(g["name"], None, 14):  # подарков вне датасета (новые) ряд цены строится по продажам
+            if last_ts < p["ts"] < now_ts - 3600:
+                rows.append((p["ts"], g["name"], "", float(p["price_ton"])))
+    if rows:
+        async with db.connect() as conn:
+            await conn.executemany("INSERT OR REPLACE INTO own_floors (ts, gift, model, price_ton) VALUES (?,?,?,?)", rows)
+            await conn.commit()
+    return len(rows)
+
+
+async def own_snapshots():
+    """Раз в час сохраняет снимок цен приложения: графики и рост продолжаются, даже когда внешний датасет не обновляется."""
+    await asyncio.sleep(150)
+    while True:
+        try:
+            n = await _own_snapshot_once()
+            logging.info("own snapshots: +%d rows", n)
+        except Exception as e:
+            logging.warning("own snapshots: %s", e)
+        await asyncio.sleep(3600)
 
 
 @app.get("/api/models/top")
@@ -1663,7 +1791,7 @@ async def marketcap(days: int = 36500):
     ton_usd = rate[0]["ton_usd"] if rate else None
     glist = await gifts()
     total = sum(g["cap_ton"] for g in glist if g["cap_ton"])
-    have = {r["gift"] for r in await q("SELECT DISTINCT gift FROM floors WHERE model = ''")}
+    have = {r["gift"] for r in await q("SELECT g.name AS gift FROM gifts g WHERE EXISTS (SELECT 1 FROM floors f WHERE f.gift = g.name AND f.model = '' LIMIT 1)")}
     extra = sum(g["cap_ton"] for g in glist if g["cap_ton"] and g["name"] not in have)
     pts = [{"ts": r["ts"], "ton": r["ton"] + extra,
             "usd": r["usd"] + extra * (r["usd"] / r["ton"] if r["ton"] else (ton_usd or 0))}

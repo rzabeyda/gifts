@@ -11,6 +11,8 @@ from urllib.parse import quote
 import httpx
 
 import db
+
+OWNER_QUIET = True  # уведомления владельцу о донатах выключены
 import modchat
 
 log = logging.getLogger("collectors")
@@ -293,7 +295,7 @@ async def collect_donations(client: httpx.AsyncClient) -> None:
                     fresh.append((kind, who, amount, msg))
         await conn.commit()
     token, owner = os.getenv("BOT_TOKEN", ""), os.getenv("OWNER_ID", "7308147004")
-    for kind, who, amount, msg in fresh:
+    for kind, who, amount, msg in ([] if OWNER_QUIET else fresh):
         label = {"ton": "GRAM", "usdt": "USDT"}.get(kind, kind)
         text = f"Донат {amount:g} {label} от {who}" + (chr(10) + msg if msg else "")
         try:
@@ -340,7 +342,7 @@ async def collect_floors(client: httpx.AsyncClient) -> None:
             )
         await conn.commit()
     async with db.connect() as conn:  # новых данных нет — ничего не скачиваем (проверка дёшево, поэтому можно часто)
-        cur = await conn.execute("SELECT MAX(ts) AS t FROM floors WHERE model = '' AND market = ?", (MARKET,))
+        cur = await conn.execute("SELECT ts AS t FROM floors WHERE model = '' AND market = ? ORDER BY ts DESC LIMIT 1", (MARKET,))
         if details_ts <= ((await cur.fetchone())["t"] or 0):
             return
     sem = asyncio.Semaphore(8)
@@ -441,19 +443,12 @@ async def current_cap(conn):
     supply = {g: upg.get(g) or t for g, t in supply.items()}  # где есть оценка улучшенных — берём её, иначе макс. тираж
     for g, n in upg.items():  # подарки без записи о тираже (кубки), но с известным числом улучшенных
         supply.setdefault(g, n)
-    cur = await conn.execute(
-        """SELECT f.gift, f.model, f.price_ton FROM floors f
-           WHERE f.market = 'community' AND f.model != ''
-             AND f.ts = (SELECT MAX(ts) FROM floors x WHERE x.gift = f.gift AND x.model = f.model)"""
-    )
+    cur = await conn.execute(db.LATEST_MODEL_FLOORS)
     prices: dict[str, dict] = {}
     for r in await cur.fetchall():
         prices.setdefault(r["gift"], {})[r["model"]] = r["price_ton"]
-    cur = await conn.execute(  # цена подарка из датасета (floor_price_ton), как в списке
-        """SELECT f.gift, f.price_ton FROM floors f WHERE f.model = '' AND f.market = 'community'
-           AND f.ts = (SELECT MAX(ts) FROM floors x WHERE x.gift = f.gift AND x.model = '')"""
-    )
-    gfl = {r["gift"]: r["price_ton"] for r in await cur.fetchall()}
+    cur = await conn.execute(db.LATEST_GIFT_FLOORS)  # цена подарка из датасета (floor_price_ton), как в списке
+    gfl = {r["gift"]: r["price_ton"] for r in await cur.fetchall() if r["price_ton"] is not None}
     cap = 0.0
     for gift, total in supply.items():
         floor = gfl.get(gift) or caps.collection_floor(prices.get(gift, {}))
@@ -472,7 +467,7 @@ async def collect_marketcap_estimate(client: httpx.AsyncClient) -> None:
             return
         cap, usd = cur_cap
         # точка привязана ко времени последнего обновления цен в источнике: так история не забивается копиями
-        cur = await conn.execute("SELECT MAX(ts) AS t FROM floors WHERE model != '' AND market = 'community'")
+        cur = await conn.execute("SELECT ts AS t FROM floors WHERE model != '' AND market = 'community' ORDER BY ts DESC LIMIT 1")
         data_ts = (await cur.fetchone())["t"] or now()
         await conn.execute("INSERT OR REPLACE INTO marketcap VALUES (?,?,?)", (data_ts, usd, cap))
         await conn.commit()

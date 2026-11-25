@@ -30,6 +30,13 @@ CREATE TABLE IF NOT EXISTS floors (
 );
 CREATE INDEX IF NOT EXISTS ix_floors ON floors (gift, model, ts);
 CREATE UNIQUE INDEX IF NOT EXISTS ux_floors ON floors (gift, model, market, ts);
+CREATE INDEX IF NOT EXISTS ix_floors_ts ON floors (ts);
+-- собственные почасовые снимки цен (по продажам): продолжают ряд, когда внешний датасет не обновляется
+CREATE TABLE IF NOT EXISTS own_floors (
+    ts INTEGER NOT NULL, gift TEXT NOT NULL, model TEXT NOT NULL DEFAULT '', price_ton REAL NOT NULL,
+    PRIMARY KEY (gift, model, ts)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS ix_own_ts ON own_floors (ts);
 -- тираж подарков (availability_total из открытого датасета)
 CREATE TABLE IF NOT EXISTS supply (
     gift_id TEXT PRIMARY KEY,
@@ -212,3 +219,22 @@ async def init() -> None:
         except Exception:
             pass
         await db.commit()
+
+
+# Внешний датасет цен перестал обновляться 18.11.2026; строки, записанные позже, — копии устаревших цен, их не используем
+DATASET_STALL_TS = 1794969300
+
+# Последняя цена каждой модели (один точечный поиск по индексу на модель, а не просмотр всей истории цен)
+LATEST_MODEL_FLOORS = """
+SELECT f.gift AS gift, f.model AS model, f.price_ton AS price_ton, f.ts AS ts
+FROM models m JOIN floors f ON f.rowid = (
+    SELECT x.rowid FROM floors x WHERE x.gift = m.gift AND x.model = m.name AND x.market = 'community' AND x.ts <= 1794969300
+    ORDER BY x.ts DESC LIMIT 1)
+"""
+# Последняя цена коллекции (floor подарка) по каждому подарку
+LATEST_GIFT_FLOORS = """
+SELECT g.name AS gift,
+       (SELECT f.price_ton FROM floors f WHERE f.gift = g.name AND f.model = '' AND f.market = 'community' AND f.ts <= 1794969300 ORDER BY f.ts DESC LIMIT 1) AS price_ton,
+       (SELECT f.ts FROM floors f WHERE f.gift = g.name AND f.model = '' AND f.market = 'community' AND f.ts <= 1794969300 ORDER BY f.ts DESC LIMIT 1) AS ts
+FROM gifts g
+"""
