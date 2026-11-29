@@ -431,6 +431,7 @@ async def upgraded_map(conn, min_n: int = 10) -> dict[str, int]:
 
 
 # ---- Цены с маркета Portals (Partner API, ключ только для чтения, лимит 1 запрос/с) ----
+PORTALS_HIST: list = []  # (время, {подарок: цена}) за последние 3 часа: для изменения за 30 минут
 PORTALS = {"t": 0.0, "gift": {}, "model": {}}  # свежие цены коллекций и моделей, обновляются раз в 10 минут
 
 
@@ -438,15 +439,43 @@ def _nk(s: str) -> str:
     return re.sub(r"[^a-z0-9]", "", (s or "").lower().replace("’", "'"))
 
 
-async def collect_portals(client: httpx.AsyncClient) -> None:
+_portals_gate = {"lock": None, "last": 0.0}
+
+
+async def portals_get(client: httpx.AsyncClient, path: str, params=None, timeout: float = 30):
+    """Запрос к Partner API: все запросы идут по очереди не чаще раза в 1.2 с (лимит ключа — 1 запрос в секунду)."""
     key = os.getenv("PORTALS_KEY", "")
     if not key:
+        return None
+    if _portals_gate["lock"] is None:
+        _portals_gate["lock"] = asyncio.Lock()
+    async with _portals_gate["lock"]:
+        wait = _portals_gate["last"] + 1.2 - time.time()
+        if wait > 0:
+            await asyncio.sleep(wait)
+        try:
+            return await client.get("https://portal-market.com/partners" + path, params=params, headers={"Authorization": "partners " + key}, timeout=timeout)
+        finally:
+            _portals_gate["last"] = time.time()
+
+
+_portals_cids: dict = {"t": 0.0, "v": {}}
+
+
+async def portals_cid(client: httpx.AsyncClient, gift: str):
+    """ID коллекции на маркете по названию подарка (список обновляется раз в 30 минут)."""
+    if time.time() - _portals_cids["t"] > 1800 or not _portals_cids["v"]:
+        r = await portals_get(client, "/collections/preview")
+        if r is not None and r.status_code == 200:
+            _portals_cids.update(t=time.time(), v={_nk(x["name"]): x["id"] for x in r.json().get("collections") or []})
+    return _portals_cids["v"].get(_nk(gift))
+
+
+async def collect_portals(client: httpx.AsyncClient) -> None:
+    r1 = await portals_get(client, "/collections/floors")
+    r2 = await portals_get(client, "/collections/attribute-floors", timeout=60)
+    if r1 is None or r2 is None:
         return
-    hdr = {"Authorization": "partners " + key}
-    base = "https://portal-market.com/partners"
-    r1 = await client.get(base + "/collections/floors", headers=hdr)
-    await asyncio.sleep(1.3)
-    r2 = await client.get(base + "/collections/attribute-floors", headers=hdr, timeout=60)
     if r1.status_code != 200 or r2.status_code != 200:
         log.warning("portals: status %s/%s", r1.status_code, r2.status_code)
         return
@@ -474,7 +503,21 @@ async def collect_portals(client: httpx.AsyncClient) -> None:
         log.warning("portals: only %d gifts matched", len(gift))
         return
     PORTALS.update(t=time.time(), gift=gift, model=model)
+    PORTALS_HIST.append((time.time(), dict(gift)))
+    while PORTALS_HIST and PORTALS_HIST[0][0] < time.time() - 3 * 3600:
+        PORTALS_HIST.pop(0)
     log.info("portals: %d gifts, %d models", len(gift), len(model))
+
+
+def portals_change(name: str, minutes: int = 30):
+    """Изменение цены подарка (%) за ~minutes минут по снимкам маркета (раз в 10 минут); None, если истории пока мало."""
+    if not portals_fresh() or not PORTALS_HIST:
+        return None
+    want = time.time() - minutes * 60
+    t0, snap = min(PORTALS_HIST, key=lambda x: abs(x[0] - want))
+    if abs(t0 - want) > 360 or not snap.get(name) or not PORTALS["gift"].get(name):
+        return None
+    return round((PORTALS["gift"][name] / snap[name] - 1) * 100, 2)
 
 
 def portals_fresh() -> bool:

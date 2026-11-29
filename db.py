@@ -119,6 +119,22 @@ CREATE TABLE IF NOT EXISTS alerts (
     active INTEGER NOT NULL DEFAULT 1,
     last_fire INTEGER NOT NULL DEFAULT 0
 );
+-- снайпер: пользователь задаёт коллекцию (и модель) и максимальную цену, бот пишет, когда на маркете появляется подходящий лот
+CREATE TABLE IF NOT EXISTS snipes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    tg_id INTEGER NOT NULL,
+    gift TEXT NOT NULL,
+    model TEXT NOT NULL DEFAULT '',
+    max_price REAL NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created INTEGER NOT NULL DEFAULT 0,
+    hits INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS ix_snipes_tg ON snipes (tg_id);
+CREATE TABLE IF NOT EXISTS snipe_hits (
+    snipe_id INTEGER NOT NULL, nft_id TEXT NOT NULL, price REAL NOT NULL, ts INTEGER NOT NULL,
+    PRIMARY KEY (snipe_id, nft_id)
+) WITHOUT ROWID;
 -- точное число улучшенных подарков коллекции: наибольший существующий номер на публичных страницах t.me/nft/<Имя>-<номер>
 CREATE TABLE IF NOT EXISTS issued_exact (
     gift TEXT PRIMARY KEY,

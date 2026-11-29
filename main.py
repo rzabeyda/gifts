@@ -1,4 +1,5 @@
 import asyncio
+import calendar
 import io
 import logging
 import re
@@ -64,6 +65,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(keep_warm()),
         asyncio.create_task(own_snapshots()),
         asyncio.create_task(alerts_loop()),
+        asyncio.create_task(snipe_loop()),
         asyncio.create_task(digest_loop()),
         asyncio.create_task(snapshot_loop()),
         asyncio.create_task(credit_referrals()),
@@ -258,6 +260,9 @@ async def _gifts_compute():
             trades.setdefault(x["gift"], {})[per] = (x["n"], x["v"])
     for r in rows:  # цена подарка; капитализация = число улучшенных × эта цена
         g0 = gfl.get(r["name"])
+        c30 = collectors.portals_change(r["name"], 30)
+        if c30 is not None:
+            r["changes"] = {**(r.get("changes") or {}), "30m": c30}
         if collectors.portals_fresh() and r["name"] in collectors.PORTALS["gift"]:
             r["floor_ton"] = collectors.PORTALS["gift"][r["name"]]
         elif g0 and now_ts - g0["ts"] < FRESH_SNAPSHOT:
@@ -282,6 +287,8 @@ async def _gifts_compute():
         r["volume"] = {per: round((t.get(per) or (0, 0))[1] or 0, 1) for per in PERIOD_DAYS}
         mp = mkt.get(r["name"])
         r["markets"] = {"portals": mp["portals"], "mrkt": mp["mrkt"], "getgems": mp["getgems"]} if mp else {}
+        if collectors.portals_fresh() and r["name"] in collectors.PORTALS["gift"]:
+            r["markets"] = {"portals": collectors.PORTALS["gift"][r["name"]]}  # цены остальных маркетов из старого датасета устарели — не показываем
     return rows
 
 
@@ -543,6 +550,76 @@ _live_state = {"last": 0.0, "lock": asyncio.Lock()}
 LIVE_TTL, LIVE_GAP = 300, 3.0  # кэш на ключ 5 минут; не чаще одного запроса к peek.tg раз в 3 секунды
 
 
+_tonusd_cache: dict = {"t": 0.0, "v": []}
+
+
+@app.get("/api/tonusd")
+async def api_tonusd():
+    """История курса TON к USD (точки примерно раз в 11 часов с декабря 2025): график в долларах считается по курсу на момент каждой точки."""
+    if _tonusd_cache["v"] and time.time() - _tonusd_cache["t"] < 6 * 3600:
+        return {"p": _tonusd_cache["v"]}
+    start, end, pts = 1764547200, int(time.time()), {}
+    step = (end - start) // 4 + 1
+    try:
+        async with httpx.AsyncClient(timeout=30) as c:
+            for i in range(4):
+                a, b = start + i * step, min(end, start + (i + 1) * step)
+                r = await c.get("https://tonapi.io/v2/rates/chart", params={"token": "ton", "currency": "usd", "start_date": a, "end_date": b, "points_count": 200})
+                for t, v in r.json().get("points", []):
+                    pts[int(t)] = float(v)
+                await asyncio.sleep(1.3)
+    except Exception as e:
+        logging.warning("tonusd: %s", e)
+    out = [[t, round(v, 5)] for t, v in sorted(pts.items()) if v > 0]
+    if out:
+        _tonusd_cache.update(t=time.time(), v=out)
+    return {"p": out or _tonusd_cache["v"]}
+
+
+_lots_cache: dict = {}
+
+
+@app.get("/api/lots")
+async def api_lots(gift: str, model: str = "", backdrop: str = "", offset: int = 0):
+    """Выставленные на маркете подарки коллекции (можно с моделью и фоном), от дешёвых к дорогим, по 50. Кэш 45 секунд."""
+    if len(gift) > 80 or len(model) > 120 or len(backdrop) > 60 or not (0 <= offset <= 2000):
+        raise HTTPException(400, "bad request")
+    key = (gift, model, backdrop, offset)
+    hit = _lots_cache.get(key)
+    if hit and time.time() - hit[0] < 45:
+        return hit[1]
+    if not os.getenv("PORTALS_KEY"):
+        return {"items": [], "more": False, "ok": False}
+    async with httpx.AsyncClient(timeout=30) as c:
+        cid = await collectors.portals_cid(c, gift)
+        if not cid:
+            return {"items": [], "more": False, "ok": False}
+        params = {"collection_id": cid, "status": "listed", "sort_by": "price asc", "limit": 50, "offset": offset}
+        if model:
+            params["filter_by_models"] = model
+        if backdrop:
+            params["filter_by_backdrops"] = backdrop
+        r = await collectors.portals_get(c, "/nfts/search", params)
+    if r is None or r.status_code != 200:
+        return {"items": [], "more": False, "ok": False}
+    res = r.json().get("results") or []
+    items = []
+    for x in res:
+        at = {a.get("type"): a.get("value") for a in x.get("attributes") or []}
+        rar = {a.get("type"): a.get("rarity_per_mille") for a in x.get("attributes") or []}
+        try:
+            price = float(x.get("price"))
+        except (TypeError, ValueError):
+            continue
+        items.append({"id": x.get("id"), "number": x.get("external_collection_number"), "model": at.get("model"), "backdrop": at.get("backdrop"),
+                      "symbol": at.get("symbol"), "photo": x.get("photo_url"), "rar": {k: (round(v / 10, 2) if isinstance(v, (int, float)) else None) for k, v in rar.items()}, "price": price, "url": PORTALS_GIFT_LINK.format(id=x.get("id"))})
+    out = {"items": items, "more": len(res) >= 50, "ok": True}
+    if len(_lots_cache) > 300:
+        _lots_cache.clear()
+    _lots_cache[key] = (time.time(), out)
+    return out
+
+
 @app.get("/api/live")
 async def api_live(gift: str, model: str = ""):
     """Самые дешёвые лоты подарка/модели по маркетам: {markets: {market: мин. цена}, items: [...], total}. Без данных о владельцах."""
@@ -572,8 +649,10 @@ async def api_live(gift: str, model: str = ""):
             data = r.json()
         except Exception as e:
             logging.warning("live %s/%s: %s", gift, model, e)
-            v = hit["v"] if hit else {"markets": {}, "items": [], "total": 0, "ok": False}
-            _live_cache[key] = {"t": time.time() - LIVE_TTL + 900, "v": v}  # при отказе не повторяем запрос 15 минут
+            pp = (collectors.PORTALS["model"].get((gift, model)) if model else None) or collectors.PORTALS["gift"].get(gift)
+            mkp = {"portals": pp} if pp and collectors.portals_fresh() else {}  # живая цена маркета из партнёрского API
+            v = hit["v"] if hit and hit["v"].get("ok") else {"markets": mkp, "items": [], "total": 0, "ok": False}
+            _live_cache[key] = {"t": time.time() - LIVE_TTL + 120, "v": v}  # при отказе не повторяем запрос 2 минуты
             return v
         mk, items = {}, []
         for x in data.get("results", []):
@@ -674,6 +753,12 @@ class HoldIn(BaseModel):
     qty: float
 
 
+class SnipeIn(BaseModel):
+    gift: str
+    model: str = ""
+    price: float
+
+
 class AlertIn(BaseModel):
     gift: str
     model: str = ""
@@ -681,7 +766,7 @@ class AlertIn(BaseModel):
     value: float
 
 
-LIMITS = {"favs": 300, "portfolio": 100, "alerts": 30}
+LIMITS = {"favs": 300, "portfolio": 100, "alerts": 30, "snipes": 10}
 
 
 _mine_cache: dict = {}
@@ -1217,6 +1302,8 @@ async def api_me(request: Request):
         "favs": await q("SELECT kind, gift, model FROM favs WHERE tg_id = ? ORDER BY ts DESC", (uid,)),
         "portfolio": await q("SELECT gift, model, qty FROM portfolio WHERE tg_id = ?", (uid,)),
         "alerts": await q("SELECT id, gift, model, cond, value, active FROM alerts WHERE tg_id = ? ORDER BY id DESC", (uid,)),
+        "snipes": await q("SELECT id, gift, model, max_price, active, hits FROM snipes WHERE tg_id = ? ORDER BY id DESC", (uid,)),
+        "admin": uid == OWNER_ID,  # снайпер доступен только владельцу
     }
 
 
@@ -1276,6 +1363,188 @@ async def api_alert_del(aid: int, request: Request):
         await conn.execute("DELETE FROM alerts WHERE id=? AND tg_id=?", (aid, uid))
         await conn.commit()
     return {"ok": True}
+
+
+@app.post("/api/snipes")
+async def api_snipe_add(body: SnipeIn, request: Request):
+    uid = await current_user(request)
+    if uid != OWNER_ID:
+        raise HTTPException(403, "admin only")
+    if len(body.gift) > 80 or len(body.model) > 120 or not (0 < body.price < 1e7):
+        raise HTTPException(400, "bad request")
+    if not await q("SELECT 1 FROM gifts WHERE name = ? AND upgradable = 1", (body.gift,)):
+        raise HTTPException(400, "bad gift")
+    if body.model and not await q("SELECT 1 FROM models WHERE gift = ? AND name = ?", (body.gift, body.model)):
+        raise HTTPException(400, "bad model")
+    async with db.connect() as conn:
+        n = (await (await conn.execute("SELECT COUNT(*) FROM snipes WHERE tg_id=?", (uid,))).fetchone())[0]
+        if n >= LIMITS["snipes"]:
+            raise HTTPException(400, "limit")
+        cur = await conn.execute("INSERT INTO snipes (tg_id, gift, model, max_price, created) VALUES (?,?,?,?,?)", (uid, body.gift, body.model, body.price, int(time.time())))
+        await conn.commit()
+    _snipe_state["t"] = 0.0  # список для цикла обновится сразу
+    return {"id": cur.lastrowid}
+
+
+@app.put("/api/snipes/{sid}")
+async def api_snipe_edit(sid: int, body: SnipeIn, request: Request):
+    uid = await current_user(request)
+    if uid != OWNER_ID:
+        raise HTTPException(403, "admin only")
+    if len(body.gift) > 80 or len(body.model) > 120 or not (0 < body.price < 1e7):
+        raise HTTPException(400, "bad request")
+    if not await q("SELECT 1 FROM gifts WHERE name = ? AND upgradable = 1", (body.gift,)):
+        raise HTTPException(400, "bad gift")
+    if body.model and not await q("SELECT 1 FROM models WHERE gift = ? AND name = ?", (body.gift, body.model)):
+        raise HTTPException(400, "bad model")
+    async with db.connect() as conn:
+        await conn.execute("UPDATE snipes SET gift=?, model=?, max_price=?, active=1, created=? WHERE id=? AND tg_id=?", (body.gift, body.model, body.price, int(time.time()), sid, uid))
+        await conn.execute("DELETE FROM snipe_hits WHERE snipe_id=?", (sid,))
+        await conn.commit()
+    _snipe_state["t"] = 0.0
+    return {"ok": True}
+
+
+@app.delete("/api/snipes/{sid}")
+async def api_snipe_del(sid: int, request: Request):
+    uid = await current_user(request)
+    async with db.connect() as conn:
+        await conn.execute("DELETE FROM snipes WHERE id=? AND tg_id=?", (sid, uid))
+        await conn.commit()
+    _snipe_state["t"] = 0.0
+    return {"ok": True}
+
+
+_snipe_state: dict = {"t": 0.0, "rows": [], "names": {}, "seen": {}, "first": True}
+PORTALS_GIFT_LINK = "https://t.me/portals/market?startapp=gift_{id}_k388eg"
+
+
+def _nkey(x: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (x or "").lower().replace("\u2019", "'"))
+
+
+async def _snipe_notify(c: httpx.AsyncClient, token: str, sn: dict, gift: str, model: str, num, price: float, nft_id: str) -> int:
+    ru = sn["lang"] == "ru"
+    what = f"{model} · {gift}" if model else gift
+    num_s = f" #{num}" if num else ""
+    text = (f"Снайпер: {what}{num_s} за {price:g} GRAM\nТвой лимит {sn['max_price']:g}" if ru else f"Sniper: {what}{num_s} for {price:g} GRAM\nYour limit {sn['max_price']:g}")
+    r = await c.post(f"https://api.telegram.org/bot{token}/sendMessage", json={
+        "chat_id": sn["tg_id"], "text": text,
+        "reply_markup": {"inline_keyboard": [[{"text": "Купить на Portals" if ru else "Buy on Portals", "url": PORTALS_GIFT_LINK.format(id=nft_id)}]]}})
+    return r.status_code
+
+
+def _iso_ts(x: str) -> float:
+    try:
+        return calendar.timegm(time.strptime((x or "")[:19], "%Y-%m-%dT%H:%M:%S"))
+    except Exception:
+        return 0.0
+
+
+async def _snipe_event(c, token: str, a: dict, only_new: bool) -> None:
+    """Одно событие ленты (новый лот или снижение цены): сообщение каждому снайперу, которому он подходит."""
+    st = _snipe_state
+    nft = a.get("nft") or {}
+    try:
+        price = float(nft.get("price") or a.get("amount"))
+    except (TypeError, ValueError):
+        return
+    if nft.get("status") not in (None, "listed") or not nft.get("id"):
+        return
+    gift = st["names"].get(_nkey(nft.get("name")))
+    if not gift:
+        return
+    model = next((x.get("value") for x in nft.get("attributes") or [] if x.get("type") == "model"), "") or ""
+    ev_ts = _iso_ts(a.get("created_at"))
+    done_users = set()
+    for sn in st["rows"]:
+        if sn["gift"] != gift or sn["tg_id"] in done_users or price > sn["max_price"]:
+            continue
+        if sn["model"] and _nkey(sn["model"]) != _nkey(model):
+            continue
+        if ev_ts and ev_ts < sn["created"] - 5:  # лоты, появившиеся до создания снайпера, не считаем
+            continue
+        prev = await q("SELECT price FROM snipe_hits WHERE snipe_id = ? AND nft_id = ?", (sn["id"], nft["id"]))
+        if prev and prev[0]["price"] <= price:
+            continue
+        done_users.add(sn["tg_id"])
+        code = await _snipe_notify(c, token, sn, gift, model, nft.get("external_collection_number"), price, nft["id"])
+        async with db.connect() as conn:
+            await conn.execute("INSERT OR REPLACE INTO snipe_hits VALUES (?,?,?,?)", (sn["id"], nft["id"], price, int(time.time())))
+            await conn.execute("UPDATE snipes SET hits = hits + 1, active = ? WHERE id = ?", (0 if code == 403 else 1, sn["id"]))  # заблокировавшему бота больше не пишем
+            await conn.commit()
+        if code == 403:
+            st["t"] = 0.0
+        logging.info("snipe: %s -> %s code %s", sn["id"], nft["id"], code)
+        await asyncio.sleep(0.05)
+
+
+async def snipe_loop():
+    """Снайпер. Каждые ~6 секунд читаем ленту новых лотов маркета (там ~2 лота в секунду, страница даёт 20 событий);
+    раз в минуту отдельно проверяем коллекции/модели, на которые стоят снайперы: так ловим и снижения цены."""
+    await asyncio.sleep(90)
+    st = _snipe_state
+    st.setdefault("cid", {})
+    st.setdefault("cid_t", 0.0)
+    st.setdefault("grp_t", 0.0)
+    async with httpx.AsyncClient(timeout=30) as c:
+        while True:
+            try:
+                token = os.getenv("BOT_TOKEN", "")
+                if time.time() - st["t"] > 30:  # активные снайперы и названия коллекций обновляем раз в 30 секунд
+                    st["rows"] = await q("SELECT s.*, COALESCE(u.lang, 'ru') AS lang FROM snipes s LEFT JOIN users u ON u.tg_id = s.tg_id WHERE s.active = 1")
+                    st["names"] = {_nkey(r["name"]): r["name"] for r in await q("SELECT name FROM gifts WHERE upgradable = 1")}
+                    st["t"] = time.time()
+                if st["rows"] and token and os.getenv("PORTALS_KEY"):
+                    new = []
+                    for page in range(4):  # лента новых лотов
+                        r = await collectors.portals_get(c, "/market/actions/", {"action_types": ["listing"], "limit": 20, "offset": page * 20})
+                        if r is None or r.status_code != 200:
+                            break
+                        acts = r.json().get("actions") or []
+                        fresh = []
+                        for a in acts:
+                            k = ((a.get("nft") or {}).get("id"), a.get("type"), a.get("created_at"))
+                            if k in st["seen"]:
+                                continue
+                            st["seen"][k] = 1
+                            fresh.append(a)
+                        new += fresh
+                        if len(fresh) < len(acts) or len(acts) < 20:  # дошли до уже виденных событий
+                            break
+                    if len(st["seen"]) > 6000:
+                        for k in list(st["seen"])[:2000]:
+                            st["seen"].pop(k, None)
+                    if st["first"]:  # после запуска только запоминаем ленту, чтобы не слать старое
+                        st["first"] = False
+                        new = []
+                    for a in new:
+                        await _snipe_event(c, token, a, True)
+                    if time.time() - st["grp_t"] > 60:  # отдельная проверка по коллекциям и моделям: снижения цены и пропущенные лоты
+                        st["grp_t"] = time.time()
+                        if time.time() - st["cid_t"] > 1800 or not st["cid"]:
+                            r = await collectors.portals_get(c, "/collections/preview")
+                            if r is not None and r.status_code == 200:
+                                st["cid"] = {_nkey(x["name"]): x["id"] for x in r.json().get("collections") or []}
+                                st["cid_t"] = time.time()
+                        groups: dict = {}
+                        for sn in st["rows"]:
+                            g = groups.setdefault((sn["gift"], sn["model"]), 0.0)
+                            groups[(sn["gift"], sn["model"])] = max(g, sn["max_price"])
+                        for (gift, model), mx in list(groups.items())[:20]:
+                            cid = st["cid"].get(_nkey(gift))
+                            if not cid:
+                                continue
+                            params = {"collection_id": cid, "action_types": ["listing", "price_update"], "limit": 20, "max_price": f"{mx:g}"}
+                            if model:
+                                params["filter_by_models"] = [model]
+                            r = await collectors.portals_get(c, "/market/actions/", params)
+                            if r is not None and r.status_code == 200:
+                                for a in r.json().get("actions") or []:
+                                    await _snipe_event(c, token, a, False)
+            except Exception as e:
+                logging.warning("snipe: %s", e)
+            await asyncio.sleep(6)
 
 
 def alert_hit(cond: str, value: float, price: float | None, change: float | None) -> bool:
