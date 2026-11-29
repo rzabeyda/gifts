@@ -430,6 +430,58 @@ async def upgraded_map(conn, min_n: int = 10) -> dict[str, int]:
     return out
 
 
+# ---- Цены с маркета Portals (Partner API, ключ только для чтения, лимит 1 запрос/с) ----
+PORTALS = {"t": 0.0, "gift": {}, "model": {}}  # свежие цены коллекций и моделей, обновляются раз в 10 минут
+
+
+def _nk(s: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower().replace("’", "'"))
+
+
+async def collect_portals(client: httpx.AsyncClient) -> None:
+    key = os.getenv("PORTALS_KEY", "")
+    if not key:
+        return
+    hdr = {"Authorization": "partners " + key}
+    base = "https://portal-market.com/partners"
+    r1 = await client.get(base + "/collections/floors", headers=hdr)
+    await asyncio.sleep(1.3)
+    r2 = await client.get(base + "/collections/attribute-floors", headers=hdr, timeout=60)
+    if r1.status_code != 200 or r2.status_code != 200:
+        log.warning("portals: status %s/%s", r1.status_code, r2.status_code)
+        return
+    async with db.connect() as conn:
+        gnames = {_nk(r["name"]): r["name"] for r in await (await conn.execute("SELECT name FROM gifts WHERE upgradable = 1")).fetchall()}
+        mnames = {(r["gift"], _nk(r["name"])): r["name"] for r in await (await conn.execute("SELECT gift, name FROM models")).fetchall()}
+    gift: dict[str, float] = {}
+    for slug, price in (r1.json().get("floorPrices") or {}).items():
+        n = gnames.get(_nk(slug))
+        try:
+            if n and float(price) > 0:
+                gift[n] = float(price)
+        except (TypeError, ValueError):
+            pass
+    model: dict[tuple, float] = {}
+    for m in r2.json().get("models") or []:
+        g = gnames.get(_nk(m.get("collection_name")))
+        mn = mnames.get((g, _nk(m.get("name")))) if g else None
+        try:
+            if mn and float(m["floor_price"]) > 0:
+                model[(g, mn)] = float(m["floor_price"])
+        except (TypeError, ValueError, KeyError):
+            pass
+    if len(gift) < 50:  # ответ неполный: старые цены не затираем
+        log.warning("portals: only %d gifts matched", len(gift))
+        return
+    PORTALS.update(t=time.time(), gift=gift, model=model)
+    log.info("portals: %d gifts, %d models", len(gift), len(model))
+
+
+def portals_fresh() -> bool:
+    return time.time() - PORTALS["t"] < 3600
+
+
+
 async def current_cap(conn):
     """Текущая оценка капитализации: сумма по подаркам (тираж × цена подарка), см. caps.py.
 
@@ -449,6 +501,10 @@ async def current_cap(conn):
         prices.setdefault(r["gift"], {})[r["model"]] = r["price_ton"]
     cur = await conn.execute(db.LATEST_GIFT_FLOORS)  # цена подарка из датасета (floor_price_ton), как в списке
     gfl = {r["gift"]: r["price_ton"] for r in await cur.fetchall() if r["price_ton"] is not None}
+    if portals_fresh():
+        gfl.update(PORTALS["gift"])
+        for (g, m), v in PORTALS["model"].items():
+            prices.setdefault(g, {})[m] = v
     cap = 0.0
     for gift, total in supply.items():
         floor = gfl.get(gift) or caps.collection_floor(prices.get(gift, {}))

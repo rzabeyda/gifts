@@ -53,6 +53,7 @@ async def lifespan(app: FastAPI):
         asyncio.create_task(collectors.run_forever(collectors.collect_supply, 6 * 3600, "supply")),
         asyncio.create_task(collectors.run_forever(collectors.collect_marketcap_estimate, 600, "marketcap-est")),
         asyncio.create_task(collectors.run_forever(collectors.collect_floors, 600, "floors")),
+        asyncio.create_task(collectors.run_forever(collectors.collect_portals, 600, "portals")),
         asyncio.create_task(collectors.run_forever(collectors.collect_peek, 900, "peek")),
         asyncio.create_task(collectors.run_forever(collectors.collect_donations, 600, "donations")),
         asyncio.create_task(collectors.run_forever(collectors.collect_peek_models, 3 * 3600, "peek-models")),
@@ -196,6 +197,9 @@ async def effective_floors() -> dict:
             cur = out.setdefault(r["gift"], {}).get(r["model"])
             if cur is None or r["price_ton"] < cur[0]:
                 out[r["gift"]][r["model"]] = (r["price_ton"], "sale")
+    if collectors.portals_fresh():  # настоящие цены маркета важнее оценок по датасету и продажам
+        for (g, m), v in collectors.PORTALS["model"].items():
+            out.setdefault(g, {})[m] = (v, "market")
     _eff_cache.update(t=time.time(), v=out)
     return out
 
@@ -254,7 +258,9 @@ async def _gifts_compute():
             trades.setdefault(x["gift"], {})[per] = (x["n"], x["v"])
     for r in rows:  # цена подарка; капитализация = число улучшенных × эта цена
         g0 = gfl.get(r["name"])
-        if g0 and now_ts - g0["ts"] < FRESH_SNAPSHOT:
+        if collectors.portals_fresh() and r["name"] in collectors.PORTALS["gift"]:
+            r["floor_ton"] = collectors.PORTALS["gift"][r["name"]]
+        elif g0 and now_ts - g0["ts"] < FRESH_SNAPSHOT:
             r["floor_ton"] = g0["price_ton"]
         elif g0 is None and r["name"] in sale_floor:  # подарка нет в датасете — цена по свежим продажам
             r["floor_ton"] = sale_floor[r["name"]]
